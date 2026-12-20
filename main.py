@@ -1,18 +1,21 @@
-"""Aviakassa Telegram boti.
+""Aviakassa Telegram boti.
 
 Oqim: salom -> qayerdan -> qayerga -> reys turi -> uchish sanasi
-      -> (qaytish sanasi) -> bagaj -> narx + "Sotib olish" tugmasi.
+      -> (qaytish sanasi) -> bagaj -> peresadka -> pul birligi -> chiptalar ro'yxati
+      (Aviasales narxlari arzonidan qimmatigacha, sahifa-sahifa).
 
-Narxlar Aviasales (Travelpayouts) API'dan olinadi.
+Narxlar Aviasales (Travelpayouts) API'dan USD'da olinadi, so'ng mijoz tanlagan
+pul birligiga O'zbekiston Markaziy banki (cbu.uz) kursi bo'yicha o'giriladi.
+
 Kerakli muhit o'zgaruvchilari (Environment Variables):
     BOT_TOKEN  - BotFather bergan token
     TP_TOKEN   - Travelpayouts API token
     TP_MARKER  - Travelpayouts partner raqami (ixtiyoriy, daromad uchun)
-    CURRENCY   - valyuta, standart: usd (masalan: usd, rub, eur)
 """
 import calendar
 import logging
 import os
+import time
 from datetime import date, timedelta
 
 import httpx
@@ -37,10 +40,13 @@ log = logging.getLogger("bobur-bot")
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 TP_TOKEN = os.getenv("TP_TOKEN")
 TP_MARKER = os.getenv("TP_MARKER", "")
-CURRENCY = os.getenv("CURRENCY", "usd").lower()
 
 API_URL = "https://api.travelpayouts.com/aviasales/v3/prices_for_dates"
+RATES_URL = "https://cbu.uz/uz/arkhiv-kursov-valyut/json/"
 SITE_URL = "https://www.aviasales.com"
+
+MAX_OFFERS = 30  # API'dan nechta chipta olinadi
+PER_PAGE = 5  # bir sahifada nechta chipta ko'rsatiladi
 
 CITIES = {
     "TAS": "Toshkent",
@@ -70,6 +76,20 @@ BAGGAGE = {
     "30": "30 kg bagaj",
 }
 
+STOPS = {
+    "any": "✈️ Farqi yo'q (hammasi)",
+    "direct": "➡️ To'g'ridan-to'g'ri reys (peresadkasiz)",
+    "transfer": "🔁 Peresadkali reys",
+}
+
+CURRENCIES = {
+    "uzs": "🇺🇿 So'm (UZS)",
+    "usd": "🇺🇸 Dollar (USD)",
+    "eur": "🇪🇺 Yevro (EUR)",
+    "rub": "🇷🇺 Rubl (RUB)",
+}
+SHORT = {"uzs": "UZS", "usd": "USD", "eur": "EUR", "rub": "RUB"}
+
 MONTHS = [
     "Yanvar", "Fevral", "Mart", "Aprel", "May", "Iyun",
     "Iyul", "Avgust", "Sentabr", "Oktabr", "Noyabr", "Dekabr",
@@ -96,6 +116,67 @@ async def send(update: Update, text: str, kb: Markup | None = None) -> None:
             log.debug("edit skipped: %s", exc)
     else:
         await update.effective_message.reply_text(text, reply_markup=kb)
+
+
+# ---------- Valyuta kurslari (O'zbekiston Markaziy banki) ----------
+
+_rates_cache: dict = {"ts": 0.0, "data": {}}
+
+
+async def get_rates() -> dict:
+    """{'USD': so'm, 'EUR': so'm, 'RUB': so'm, ...} - 1 birlik necha so'm. 1 soat keshlanadi."""
+    if _rates_cache["data"] and time.time() - _rates_cache["ts"] < 3600:
+        return _rates_cache["data"]
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            resp = await client.get(RATES_URL)
+            resp.raise_for_status()
+            rows = resp.json()
+        data = {}
+        for row in rows:
+            nominal = float(row.get("Nominal") or 1)
+            data[row["Ccy"]] = float(row["Rate"]) / nominal
+        if "USD" in data:
+            _rates_cache.update(ts=time.time(), data=data)
+    except Exception:
+        log.exception("Valyuta kurslarini olishda xatolik")
+    return _rates_cache["data"]
+
+
+def convert(usd: float, cur: str, rates: dict) -> float | None:
+    """USD narxni tanlangan valyutaga o'giradi. Kurs bo'lmasa None."""
+    if cur == "usd":
+        return usd
+    code = SHORT[cur]
+    if "USD" not in rates:
+        return None
+    if cur == "uzs":
+        return usd * rates["USD"]
+    if code not in rates:
+        return None
+    return usd * rates["USD"] / rates[code]
+
+
+def fmt_money(value: float, cur: str) -> str:
+    if cur == "uzs":
+        return f"{int(round(value, -3)):,}".replace(",", " ") + " so'm"
+    return f"{int(round(value)):,}".replace(",", " ") + f" {SHORT[cur]}"
+
+
+def fmt_duration(minutes) -> str:
+    minutes = int(minutes)
+    return f"{minutes // 60} soat {minutes % 60} daqiqa"
+
+
+def fmt_transfers(n) -> str:
+    return "To'g'ridan-to'g'ri" if not n else f"{n} ta almashinuv"
+
+
+def buy_url(link: str) -> str:
+    url = SITE_URL + link if link.startswith("/") else link
+    if TP_MARKER:
+        url += ("&" if "?" in url else "?") + f"marker={TP_MARKER}"
+    return url
 
 
 # ---------- Klaviaturalar ----------
@@ -194,41 +275,38 @@ async def ask_bag(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     await send(update, "🧳 Bagajni tanlang:", kb)
 
 
-def buy_url(link: str) -> str:
-    url = SITE_URL + link if link.startswith("/") else link
-    if TP_MARKER:
-        url += ("&" if "?" in url else "?") + f"marker={TP_MARKER}"
-    return url
+async def ask_stops(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    kb = Markup([[Btn(label, callback_data=f"stops:{key}")] for key, label in STOPS.items()])
+    await send(update, "🔁 Peresadka (almashinuv) bo'lsinmi?", kb)
 
 
-def fmt_price(value) -> str:
-    return f"{int(round(float(value))):,}".replace(",", " ") + f" {CURRENCY.upper()}"
+async def ask_currency(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    kb = Markup([[Btn(label, callback_data=f"cur:{key}")] for key, label in CURRENCIES.items()])
+    await send(update, "💱 Narxlar qaysi pul birligida ko'rsatilsin?", kb)
 
 
-def fmt_duration(minutes) -> str:
-    minutes = int(minutes)
-    return f"{minutes // 60} soat {minutes % 60} daqiqa"
-
-
-def fmt_transfers(n) -> str:
-    return "To'g'ridan-to'g'ri" if not n else f"{n} ta almashinuv"
-
+# ---------- Qidiruv va natijalar ----------
 
 async def run_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     ud = ctx.user_data
     await send(update, "🔎 Eng yaxshi narxlar qidirilmoqda...")
 
     round_trip = ud.get("trip") == "round"
+    stops = ud.get("stops", "any")
     params = {
         "origin": ud["from"],
         "destination": ud["to"],
         "departure_at": ud["dep"],
         "one_way": "false" if round_trip else "true",
-        "currency": CURRENCY,
+        "currency": "usd",
         "sorting": "price",
-        "limit": 3,
+        "unique": "false",
+        # peresadkali tanlanganda ko'proq olamiz, chunki bir qismi saralab tashlanadi
+        "limit": 100 if stops == "transfer" else MAX_OFFERS,
         "token": TP_TOKEN,
     }
+    if stops == "direct":
+        params["direct"] = "true"
     if round_trip:
         params["return_at"] = ud["ret"]
 
@@ -246,10 +324,30 @@ async def run_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         )
         return
 
+    offers = [o for o in offers if o.get("price") is not None]
+    if stops != "any":
+        def has_transfer(o):
+            return (o.get("transfers") or 0) > 0 or (o.get("return_transfers") or 0) > 0
+
+        offers = [o for o in offers if has_transfer(o) == (stops == "transfer")]
+    offers.sort(key=lambda o: float(o["price"]))  # arzonidan qimmatiga
+    offers = offers[:MAX_OFFERS]
+    ud["offers"] = offers
+    ud["page"] = 0
+    await show_results(update, ctx)
+
+
+async def show_results(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    ud = ctx.user_data
+    offers = ud.get("offers", [])
+    cur = ud.get("cur", "usd")
+    round_trip = ud.get("trip") == "round"
+
     header = f"✈️ {city_name(ud['from'])} → {city_name(ud['to'])}\n📅 Uchish: {fmt_date(ud['dep'])}\n"
     if round_trip:
         header += f"🔙 Qaytish: {fmt_date(ud['ret'])}\n"
     header += f"🧳 Bagaj: {BAGGAGE[ud['bag']]}\n"
+    header += f"🔁 {STOPS[ud.get('stops', 'any')]}\n"
 
     again = [Btn("🔄 Yangi qidiruv", callback_data="new")]
     if not offers:
@@ -260,8 +358,25 @@ async def run_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         )
         return
 
-    lines, buttons = [header], []
-    for i, offer in enumerate(offers, start=1):
+    rates = await get_rates() if cur != "usd" else {}
+    note = ""
+    if cur != "usd" and convert(1.0, cur, rates) is None:
+        cur = "usd"
+        note = "\n⚠️ Valyuta kursi olinmadi, narxlar dollarda ko'rsatildi.\n"
+
+    pages = (len(offers) + PER_PAGE - 1) // PER_PAGE
+    page = min(max(ud.get("page", 0), 0), pages - 1)
+    ud["page"] = page
+    start = page * PER_PAGE
+    chunk = offers[start:start + PER_PAGE]
+
+    lines = [
+        header + note + f"\n📋 {len(offers)} ta variant, arzonidan qimmatiga "
+        f"({page + 1}/{pages}-sahifa)"
+    ]
+    buttons = []
+    for i, offer in enumerate(chunk, start=start + 1):
+        price = fmt_money(convert(float(offer["price"]), cur, rates), cur)
         airline = f"{offer.get('airline', '')} {offer.get('flight_number', '')}".strip()
         block = [f"{i}) ✈️ {airline}"]
         if offer.get("departure_at"):
@@ -271,18 +386,31 @@ async def run_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         block.append(f"   🔁 {fmt_transfers(offer.get('transfers'))}")
         if offer.get("duration"):
             block.append(f"   ⏱ Yo'lda: {fmt_duration(offer['duration'])}")
-        block.append(f"   💰 Narx: {fmt_price(offer['price'])}")
+        block.append(f"   💰 Narx: {price}")
         lines.append("\n".join(block))
         if offer.get("link"):
-            buttons.append(
-                [Btn(f"🛒 Sotib olish: {fmt_price(offer['price'])}", url=buy_url(offer["link"]))]
-            )
+            buttons.append([Btn(f"🛒 {i}) Sotib olish: {price}", url=buy_url(offer["link"]))])
 
-    lines.append(
-        "ℹ️ Narx — avia chipta narxi (Aviasales ma'lumoti). "
-        "Bagaj bilan yakuniy narx to'lov sahifasida ko'rinadi."
+    nav = []
+    if page > 0:
+        nav.append(Btn("◀️ Oldingi", callback_data=f"page:{page - 1}"))
+    if page < pages - 1:
+        nav.append(Btn("Keyingi ▶️", callback_data=f"page:{page + 1}"))
+    if nav:
+        buttons.append(nav)
+
+    buttons.append(
+        [
+            Btn(("✅ " if key == cur else "") + SHORT[key], callback_data=f"setcur:{key}")
+            for key in CURRENCIES
+        ]
     )
     buttons.append(again)
+
+    lines.append(
+        "ℹ️ Narx — avia chipta narxi (Aviasales ma'lumoti). Bagaj bilan yakuniy narx "
+        "to'lov sahifasida ko'rinadi. So'm va boshqa valyutalar Markaziy bank kursi bo'yicha hisoblangan."
+    )
     await send(update, "\n\n".join(lines), Markup(buttons))
 
 
@@ -303,7 +431,19 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
-    data = query.data
+    try:
+        await handle_button(update, ctx, query.data)
+    except KeyError:
+        # bot qayta ishga tushgan yoki eski tugma bosilgan
+        ctx.user_data.clear()
+        await send(
+            update,
+            "Qidiruv eskirgan. Qaytadan boshlaymiz.",
+            Markup([[Btn("✈️ Bilet qidirish", callback_data="new")]]),
+        )
+
+
+async def handle_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE, data: str) -> None:
     ud = ctx.user_data
 
     if data == "noop":
@@ -352,7 +492,25 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
     elif data.startswith("bag:"):
         ud["bag"] = data.split(":")[1]
+        await ask_stops(update, ctx)
+
+    elif data.startswith("stops:"):
+        ud["stops"] = data.split(":")[1]
+        await ask_currency(update, ctx)
+
+    elif data.startswith("cur:"):
+        ud["cur"] = data.split(":")[1]
         await run_search(update, ctx)
+
+    elif data.startswith("setcur:"):
+        cur = data.split(":")[1]
+        if cur in CURRENCIES:
+            ud["cur"] = cur
+        await show_results(update, ctx)
+
+    elif data.startswith("page:"):
+        ud["page"] = int(data.split(":")[1])
+        await show_results(update, ctx)
 
 
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
