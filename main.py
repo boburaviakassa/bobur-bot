@@ -1,17 +1,16 @@
-""Aviakassa Telegram boti.
-
-Oqim: salom -> qayerdan -> qayerga -> reys turi -> uchish sanasi
-      -> (qaytish sanasi) -> bagaj -> peresadka -> pul birligi -> chiptalar ro'yxati
-      (Aviasales narxlari arzonidan qimmatigacha, sahifa-sahifa).
-
-Narxlar Aviasales (Travelpayouts) API'dan USD'da olinadi, so'ng mijoz tanlagan
-pul birligiga O'zbekiston Markaziy banki (cbu.uz) kursi bo'yicha o'giriladi.
-
-Kerakli muhit o'zgaruvchilari (Environment Variables):
-    BOT_TOKEN  - BotFather bergan token
-    TP_TOKEN   - Travelpayouts API token
-    TP_MARKER  - Travelpayouts partner raqami (ixtiyoriy, daromad uchun)
-"""
+# Aviakassa Telegram boti.
+#
+# Oqim: salom -> qayerdan -> qayerga -> reys turi -> uchish sanasi
+#       -> (qaytish sanasi) -> bagaj -> peresadka -> pul birligi -> chiptalar ro'yxati
+#       (Aviasales narxlari arzonidan qimmatigacha, sahifa-sahifa).
+#
+# Narxlar Aviasales (Travelpayouts) API'dan USD'da olinadi, so'ng mijoz tanlagan
+# pul birligiga O'zbekiston Markaziy banki (cbu.uz) kursi bo'yicha o'giriladi.
+#
+# Kerakli muhit o'zgaruvchilari (Environment Variables):
+#     BOT_TOKEN  - BotFather bergan token
+#     TP_TOKEN   - Travelpayouts API token
+#     TP_MARKER  - Travelpayouts partner raqami (ixtiyoriy, daromad uchun)
 import calendar
 import logging
 import os
@@ -107,7 +106,7 @@ def fmt_date(iso: str) -> str:
 
 
 async def send(update: Update, text: str, kb: Markup | None = None) -> None:
-    """Tugma bosilgan bo'lsa xabarni tahrirlaydi, aks holda yangi xabar yuboradi."""
+    # Tugma bosilgan bo'lsa xabarni tahrirlaydi, aks holda yangi xabar yuboradi.
     query = update.callback_query
     if query:
         try:
@@ -124,7 +123,7 @@ _rates_cache: dict = {"ts": 0.0, "data": {}}
 
 
 async def get_rates() -> dict:
-    """{'USD': so'm, 'EUR': so'm, 'RUB': so'm, ...} - 1 birlik necha so'm. 1 soat keshlanadi."""
+    # {'USD': so'm, 'EUR': so'm, 'RUB': so'm, ...} - 1 birlik necha so'm. 1 soat keshlanadi.
     if _rates_cache["data"] and time.time() - _rates_cache["ts"] < 3600:
         return _rates_cache["data"]
     try:
@@ -144,7 +143,7 @@ async def get_rates() -> dict:
 
 
 def convert(usd: float, cur: str, rates: dict) -> float | None:
-    """USD narxni tanlangan valyutaga o'giradi. Kurs bo'lmasa None."""
+    # USD narxni tanlangan valyutaga o'giradi. Kurs bo'lmasa None.
     if cur == "usd":
         return usd
     code = SHORT[cur]
@@ -549,4 +548,3 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
