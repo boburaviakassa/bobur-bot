@@ -11,11 +11,14 @@
 #     BOT_TOKEN  - BotFather bergan token
 #     TP_TOKEN   - Travelpayouts API token
 #     TP_MARKER  - Travelpayouts partner raqami (ixtiyoriy, daromad uchun)
+#     CHANNEL_ID - kanal manzili, masalan @boburaviakassa (avtomatik e'lonlar uchun)
+#     ADMIN_ID   - sizning Telegram ID raqamingiz (/post buyrug'i uchun, ixtiyoriy)
+import asyncio
 import calendar
 import logging
 import os
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import httpx
 from telegram import InlineKeyboardButton as Btn
@@ -43,6 +46,29 @@ TP_MARKER = os.getenv("TP_MARKER", "")
 API_URL = "https://api.travelpayouts.com/aviasales/v3/prices_for_dates"
 RATES_URL = "https://cbu.uz/uz/arkhiv-kursov-valyut/json/"
 SITE_URL = "https://www.aviasales.com"
+
+# ---------- Kanalga avtomatik e'lonlar ----------
+# CHANNEL_ID  - kanal manzili, masalan @boburaviakassa (bot kanalda admin bo'lishi kerak)
+# ADMIN_ID    - sizning Telegram ID raqamingiz (/post buyrug'i bilan sinash uchun)
+CHANNEL_ID = os.getenv("CHANNEL_ID", "")
+ADMIN_ID = os.getenv("ADMIN_ID", "")
+CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/boburaviakassa")  # obuna tugmasi havolasi
+BOT_USERNAME = "boburaviakassa_bot"
+TZ = timezone(timedelta(hours=5))  # Toshkent vaqti (UTC+5)
+POST_DAYS = {2, 5, 6}  # 0=dushanba ... 2=chorshanba, 5=shanba, 6=yakshanba
+POST_TIMES = [(18, 0), (21, 0)]  # soat:daqiqa
+ROUTES_PER_POST = 5  # bitta e'londa nechta chipta
+# Bot shu shaharlardan shu yo'nalishlarning hammasini tekshirib, eng arzonlarini e'lon qiladi
+POST_ORIGINS = ["TAS", "SKD", "NMA", "AZN"]
+POST_DESTS = [
+    "IST", "DXB", "MOW", "LED", "ICN", "DEL", "JED", "ALA",
+    "FRU", "AYT", "BKK", "DOH", "SHJ", "BAK", "TBS", "KUL",
+]
+EXTRA_NAMES = {
+    "AYT": "Antalya", "BKK": "Bangkok", "DOH": "Doha", "SHJ": "Sharja",
+    "BAK": "Boku", "TBS": "Tbilisi", "KUL": "Kuala-Lumpur",
+}
+_last_posted: set = set()  # oldingi e'londa chiqqan yo'nalishlar (takrorlamaslik uchun)
 
 MAX_OFFERS = 30  # API'dan nechta chipta olinadi
 PER_PAGE = 5  # bir sahifada nechta chipta ko'rsatiladi
@@ -98,7 +124,7 @@ MAX_DAYS_AHEAD = 330
 
 
 def city_name(code: str) -> str:
-    return CITIES.get(code, code)
+    return CITIES.get(code) or EXTRA_NAMES.get(code, code)
 
 
 def fmt_date(iso: str) -> str:
@@ -413,10 +439,194 @@ async def show_results(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     await send(update, "\n\n".join(lines), Markup(buttons))
 
 
+# ---------- Kanalga avtomatik e'lon ----------
+
+def next_post_time(now: datetime) -> datetime:
+    for add in range(8):
+        day = (now + timedelta(days=add)).date()
+        if day.weekday() not in POST_DAYS:
+            continue
+        for hour, minute in POST_TIMES:
+            t = datetime(day.year, day.month, day.day, hour, minute, tzinfo=TZ)
+            if t > now:
+                return t
+    raise RuntimeError("Keyingi e'lon vaqti topilmadi")
+
+
+async def cheapest_offer(client, sem, origin: str, dest: str):
+    params = {
+        "origin": origin,
+        "destination": dest,
+        "one_way": "true",
+        "currency": "usd",
+        "sorting": "price",
+        "limit": 5,
+        "token": TP_TOKEN,
+    }
+    async with sem:
+        try:
+            resp = await client.get(API_URL, params=params)
+            resp.raise_for_status()
+            data = [o for o in resp.json().get("data", []) if o.get("price") is not None]
+        except Exception as exc:
+            log.warning("Narx olinmadi %s-%s: %s", origin, dest, exc)
+            return None
+    if not data:
+        return None
+    return origin, dest, min(data, key=lambda o: float(o["price"]))
+
+
+async def channel_post(bot, slot: int = 0) -> bool:
+    # Hamma yo'nalishlar orasidan eng arzon chiptalarni kanalga yuboradi.
+    global _last_posted
+    rates = await get_rates()
+    sem = asyncio.Semaphore(5)
+    async with httpx.AsyncClient(timeout=20) as client:
+        results = await asyncio.gather(
+            *[
+                cheapest_offer(client, sem, o, d)
+                for o in POST_ORIGINS
+                for d in POST_DESTS
+                if o != d
+            ]
+        )
+    found = sorted((r for r in results if r), key=lambda r: float(r[2]["price"]))
+
+    # har bir manzildan bittadan; oldingi e'londa chiqqanlari keyinga suriladi
+    picked, used = [], set()
+    for skip_last in (True, False):
+        for origin, dest, offer in found:
+            if len(picked) == ROUTES_PER_POST:
+                break
+            if dest in used or (skip_last and dest in _last_posted):
+                continue
+            used.add(dest)
+            picked.append((origin, dest, offer))
+    picked.sort(key=lambda r: float(r[2]["price"]))
+
+    lines, buttons = [], []
+    for origin, dest, offer in picked:
+        usd = float(offer["price"])
+        price = f"{int(round(usd)):,}".replace(",", " ") + " USD"
+        uzs = convert(usd, "uzs", rates)
+        if uzs is not None:
+            price += f" (≈ {fmt_money(uzs, 'uzs')})"
+        route = f"{city_name(origin)} → {city_name(dest)}"
+        when = fmt_date(offer["departure_at"][:10]) if offer.get("departure_at") else ""
+        lines.append(
+            f"✈️ {route}\n"
+            f"   📅 {when} · {fmt_transfers(offer.get('transfers'))}\n"
+            f"   💰 {price}"
+        )
+        if offer.get("link"):
+            buttons.append([Btn(f"🛒 {route}: {int(round(usd))} USD", url=buy_url(offer["link"]))])
+
+    if not lines:
+        log.warning("Kanalga e'lon qilish uchun chipta topilmadi")
+        return False
+
+    text = (
+        "🔥 Bobur Aviakassa: eng arzon aviachiptalar\n\n"
+        + "\n\n".join(lines)
+        + "\n\nℹ️ Narxlar o'zgarishi mumkin. Boshqa sanalar, bagaj va aniq narx uchun botdan foydalaning 👇"
+    )
+    buttons.append([Btn("🤖 Botda qidirish", url=f"https://t.me/{BOT_USERNAME}")])
+    await bot.send_message(chat_id=CHANNEL_ID, text=text, reply_markup=Markup(buttons))
+    _last_posted = {d for _, d, _ in picked}
+    return True
+
+
+async def scheduler(app) -> None:
+    while True:
+        now = datetime.now(TZ)
+        t = next_post_time(now)
+        log.info("Keyingi kanal e'loni: %s", t.strftime("%Y-%m-%d %H:%M (Toshkent)"))
+        await asyncio.sleep((t - now).total_seconds())
+        slot = t.toordinal() * len(POST_TIMES) + POST_TIMES.index((t.hour, t.minute))
+        try:
+            await channel_post(app.bot, slot)
+        except Exception:
+            log.exception("Kanalga e'lon yuborishda xatolik")
+        await asyncio.sleep(5)
+
+
+async def on_start(app) -> None:
+    if CHANNEL_ID:
+        app.bot_data["scheduler"] = asyncio.create_task(scheduler(app))
+        log.info("Kanal e'lonlari yoqildi: %s", CHANNEL_ID)
+    else:
+        log.info("CHANNEL_ID berilmagan, kanal e'lonlari o'chiq")
+
+
+async def cmd_id(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.effective_message.reply_text(f"Sizning Telegram ID raqamingiz: {update.effective_user.id}")
+
+
+async def cmd_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    # faqat admin: e'lonni darrov kanalga yuboradi (sinash uchun)
+    if not ADMIN_ID or str(update.effective_user.id) != ADMIN_ID:
+        return
+    if not CHANNEL_ID:
+        await update.effective_message.reply_text("CHANNEL_ID o'rnatilmagan.")
+        return
+    try:
+        ok = await channel_post(ctx.bot, int(time.time() // 3600))
+    except Exception as exc:
+        log.exception("/post xatolik")
+        await update.effective_message.reply_text(f"Xatolik: {exc}")
+        return
+    await update.effective_message.reply_text(
+        "✅ Kanalga yuborildi." if ok else "Chipta topilmadi, hech narsa yuborilmadi."
+    )
+
+
+# ---------- Majburiy obuna ----------
+
+_sub_cache: dict = {}  # user_id -> obuna tasdiqlangan vaqt (10 daqiqa keshlanadi)
+
+
+async def is_subscribed(bot, user_id: int) -> bool:
+    # CHANNEL_ID berilmagan bo'lsa yoki bot kanalda admin bo'lmasa, hech kimni to'smaymiz.
+    if not CHANNEL_ID:
+        return True
+    if time.time() - _sub_cache.get(user_id, 0) < 600:
+        return True
+    try:
+        member = await bot.get_chat_member(chat_id=CHANNEL_ID, user_id=user_id)
+    except Exception:
+        log.exception("Obunani tekshirib bo'lmadi (bot kanalda admin bo'lishi kerak)")
+        return True
+    ok = member.status in ("member", "administrator", "creator") or bool(
+        getattr(member, "is_member", False)
+    )
+    if ok:
+        _sub_cache[user_id] = time.time()
+    return ok
+
+
+async def send_gate(update: Update) -> None:
+    kb = Markup(
+        [
+            [Btn("📢 Kanalga obuna bo'lish", url=CHANNEL_URL)],
+            [Btn("✅ Obuna bo'ldim", callback_data="check_sub")],
+        ]
+    )
+    await send(
+        update,
+        "📢 Botdan foydalanish uchun avval kanalimizga obuna bo'ling.\n\n"
+        "Kanalda har hafta eng arzon aviachiptalar e'lon qilinadi.\n"
+        "Obuna bo'lgach, «✅ Obuna bo'ldim» tugmasini bosing.",
+        kb,
+    )
+
+
 # ---------- Handlerlar ----------
 
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     ctx.user_data.clear()
+    if not await is_subscribed(ctx.bot, update.effective_user.id):
+        await send_gate(update)
+        return
     name = update.effective_user.first_name if update.effective_user else "mehmon"
     kb = Markup([[Btn("✈️ Bilet qidirish", callback_data="new")]])
     await update.effective_message.reply_text(
@@ -429,7 +639,19 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
+    uid = update.effective_user.id
+    if query.data == "check_sub":
+        if await is_subscribed(ctx.bot, uid):
+            await query.answer("✅ Rahmat! Obuna tasdiqlandi.")
+            ctx.user_data.clear()
+            await ask_from(update, ctx)
+        else:
+            await query.answer("❌ Siz hali kanalga obuna bo'lmagansiz.", show_alert=True)
+        return
     await query.answer()
+    if not await is_subscribed(ctx.bot, uid):
+        await send_gate(update)
+        return
     try:
         await handle_button(update, ctx, query.data)
     except KeyError:
@@ -513,6 +735,9 @@ async def handle_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE, data: st
 
 
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await is_subscribed(ctx.bot, update.effective_user.id):
+        await send_gate(update)
+        return
     ud = ctx.user_data
     step = ud.get("await")
     if not step:
@@ -539,12 +764,14 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 def main() -> None:
     if not BOT_TOKEN or not TP_TOKEN:
         raise SystemExit("BOT_TOKEN va TP_TOKEN muhit o'zgaruvchilari o'rnatilmagan.")
-    app = Application.builder().token(BOT_TOKEN).build()
+    app = Application.builder().token(BOT_TOKEN).post_init(on_start).build()
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("id", cmd_id))
+    app.add_handler(CommandHandler("post", cmd_post))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     log.info("Bot ishga tushdi")
     app.run_polling()
 
 
-if __name__ == "__main__": main(
+if __name__ == "__main__": main()
